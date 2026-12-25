@@ -62,6 +62,18 @@
       user-select: none;
     }
 
+    .loading-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(255, 255, 255, 0.85);
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      z-index: 1000;
+      font-size: 1.25rem;
+      color: #333;
+    }
+
     .btn {
       padding: 4px 12px;
       font-size: 14px;
@@ -236,10 +248,47 @@
     };
 
     /**
-     * Handles XSLT transformations.
+     * Handles XSLT transformations using the WASM-based xslt-polyfill engine.
      * @namespace
      */
     const XslTransformer = {
+      POLYFILL_URL: "https://cdn.jsdelivr.net/npm/xslt-polyfill@1.0.41/xslt-polyfill.min.js",
+      /** @type {Promise<void>|null} */
+      readyPromise: null,
+
+      /**
+       * Lazily loads and initializes the WASM XSLT engine.
+       * @returns {Promise<void>}
+       */
+      async ensureReady() {
+        if (this.readyPromise) return this.readyPromise;
+        this.readyPromise = (async () => {
+          if (!window.xsltPolyfillInstalled) {
+            window.xsltDontAutoloadXmlDocs = true;
+            await new Promise((resolve, reject) => {
+              const script = document.createElement("script");
+              script.src = this.POLYFILL_URL;
+              script.charset = "utf-8";
+              script.onload = resolve;
+              script.onerror = () =>
+                reject(new Error("Failed to load XSLT polyfill script."));
+              document.head.appendChild(script);
+            });
+          }
+          if (typeof window.xsltPolyfillReady === "function") {
+            await window.xsltPolyfillReady();
+          }
+          const probe = new window.XSLTProcessor();
+          if (typeof probe.isPolyfill !== "function" || !probe.isPolyfill()) {
+            throw new Error("WASM XSLT engine did not initialize.");
+          }
+        })().catch((err) => {
+          this.readyPromise = null;
+          throw err;
+        });
+        return this.readyPromise;
+      },
+
       /**
        * Transforms XML files using XSLT.
        * @param {File[]} allFiles - All available files (for resolving references).
@@ -247,6 +296,7 @@
        * @returns {Promise<[string, string][]>} An array of [filename, transformedHTML] pairs.
        */
       async transform(allFiles, targetName = null) {
+        await this.ensureReady();
         const fileMap = await this.createFileMap(allFiles);
         let xmlFiles = allFiles.filter((f) => f.name.match(/\.xml$/i));
 
@@ -277,20 +327,62 @@
       },
 
       /**
+       * Escapes HTML special characters for safe error display.
+       * @param {string} text
+       * @returns {string}
+       */
+      escapeHtml(text) {
+        return String(text)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      },
+
+      /**
+       * Builds a fallback error HTML document.
+       * @param {string} message
+       * @returns {string}
+       */
+      createErrorHtml(message) {
+        return `<!DOCTYPE html><html><body><p style="color:#b91c1c;font-family:sans-serif;padding:16px;">${this.escapeHtml(message)}</p></body></html>`;
+      },
+
+      /**
        * Processes a single XML file, applying XSLT.
        * @param {File} file - The XML file to process.
        * @param {Object<string, Document>} fileMap - Map of available XML/XSL documents.
        * @returns {[string, string]} The filename and the transformed HTML string.
        */
       processXmlFile(file, fileMap) {
-        const xmlDoc = fileMap[file.name];
-        const xsltProcessor = new XSLTProcessor();
+        try {
+          const xmlDoc = fileMap[file.name];
+          if (!xmlDoc) {
+            return [file.name, this.createErrorHtml(`XML document not found: ${file.name}`)];
+          }
 
-        this.importStylesheets(xmlDoc, fileMap, xsltProcessor);
+          const xsltProcessor = new window.XSLTProcessor();
+          const importedCount = this.importStylesheets(xmlDoc, fileMap, xsltProcessor);
+          if (importedCount === 0) {
+            return [file.name, this.createErrorHtml(`Stylesheet not found for: ${file.name}`)];
+          }
 
-        const resultDoc = xsltProcessor.transformToDocument(xmlDoc);
-        const serializer = new XMLSerializer();
-        return [file.name, serializer.serializeToString(resultDoc)];
+          const resultDoc = xsltProcessor.transformToDocument(xmlDoc);
+          if (!resultDoc) {
+            return [file.name, this.createErrorHtml(`XSLT transformation returned empty result: ${file.name}`)];
+          }
+
+          if (resultDoc.contentType === "text/html" && resultDoc.documentElement) {
+            const doctype = resultDoc.doctype ? `<!DOCTYPE ${resultDoc.doctype.name}>\n` : "";
+            return [file.name, doctype + resultDoc.documentElement.outerHTML];
+          }
+
+          const serializer = new XMLSerializer();
+          return [file.name, serializer.serializeToString(resultDoc)];
+        } catch (err) {
+          console.error(`XSLT transformation failed for ${file.name}:`, err);
+          return [file.name, this.createErrorHtml(`XSLT transformation failed: ${err.message}`)];
+        }
       },
 
       /**
@@ -298,6 +390,7 @@
        * @param {Document} xmlDoc - The source XML document.
        * @param {Object<string, Document>} fileMap - Map of available documents.
        * @param {XSLTProcessor} xsltProcessor - The processor instance.
+       * @returns {number} Number of imported stylesheets.
        */
       importStylesheets(xmlDoc, fileMap, xsltProcessor) {
         const styleNodes = Array.from(xmlDoc.childNodes).filter(
@@ -306,13 +399,19 @@
             node.target === "xml-stylesheet"
         );
 
+        let importedCount = 0;
         styleNodes.forEach((node) => {
-          const hrefMatch = node.data.match(/href="([^"]+)"/);
+          const hrefMatch = node.data.match(/href=["']([^"']+)["']/);
           if (hrefMatch) {
-            const xslDoc = fileMap[hrefMatch[1]];
-            if (xslDoc) xsltProcessor.importStylesheet(xslDoc);
+            const rawHref = hrefMatch[1];
+            const xslDoc = fileMap[rawHref] || fileMap[rawHref.split("/").pop()];
+            if (xslDoc) {
+              xsltProcessor.importStylesheet(xslDoc);
+              importedCount++;
+            }
           }
         });
+        return importedCount;
       }
     };
 
@@ -341,6 +440,24 @@
       },
 
       /**
+       * Shows or hides a loading overlay.
+       * @param {string|null} message - Message to display, or null to hide.
+       */
+      setLoading(message) {
+        let overlay = document.querySelector(".loading-overlay");
+        if (!message) {
+          if (overlay) overlay.remove();
+          return;
+        }
+        if (!overlay) {
+          overlay = document.createElement("div");
+          overlay.className = "loading-overlay";
+          document.body.appendChild(overlay);
+        }
+        overlay.textContent = message;
+      },
+
+      /**
        * Handles the file drop event.
        * @param {DragEvent} e - The drop event.
        */
@@ -349,11 +466,19 @@
         const files = Array.from(e.dataTransfer.files);
         if (files.length === 0) return;
 
-        this.allFiles = await ZipUtils.unzipFiles(files);
-        const docs = await XslTransformer.transform(this.allFiles);
+        this.setLoading("Loading XSLT engine & transforming...");
+        try {
+          this.allFiles = await ZipUtils.unzipFiles(files);
+          const docs = await XslTransformer.transform(this.allFiles);
 
-        this.docs = docs;
-        this.renderDocs(docs, false);
+          this.docs = docs;
+          this.renderDocs(docs, false);
+        } catch (err) {
+          console.error("Failed to transform dropped files:", err);
+          alert(`Transformation failed: ${err.message}`);
+        } finally {
+          this.setLoading(null);
+        }
       },
 
       /**
