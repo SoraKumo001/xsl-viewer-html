@@ -424,8 +424,6 @@
       allFiles: [],
       /** @type {[string, string][]} List of transformed documents. */
       docs: [],
-      /** @type {any} Satoru worker instance. */
-      satoru: null,
       /** @type {number} PDF output width. */
       pdfWidth: 1500,
       /** @type {number} PDF output padding. */
@@ -703,15 +701,15 @@
         btn.innerText = "Rendering...";
 
         try {
-          const { render } = await import("https://esm.sh/satoru-render");
-          const pdf = await render({
+          const { render } = await import("https://esm.sh/wasm-html-to-image");
+          const result = await render({
             value: docs.map(v => v[1]),
             format: "pdf",
             width: this.pdfWidth,
             css: `html{padding:${this.pdfPadding}px;}`
           });
 
-          const blob = new Blob([pdf], { type: "application/pdf" });
+          const blob = new Blob([result.data], { type: "application/pdf" });
           const url = URL.createObjectURL(blob);
           window.open(url, "_blank");
         } catch (err) {
